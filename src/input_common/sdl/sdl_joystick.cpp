@@ -159,6 +159,12 @@ SDL_GameController* SDLJoystick::GetSDLGameController() const {
 void SDLJoystick::SetSDLJoystick(SDL_Joystick* joystick, SDL_GameController* controller) {
     sdl_joystick.reset(joystick);
     sdl_controller.reset(controller);
+    has_accel = false;
+    has_gyro = false;
+    // A reconnected device needs the same setup as the constructor does.
+    CreateControllerButtonMap();
+    CalibrateJoystickAxes();
+    EnableMotion();
 }
 
 void SDLJoystick::CreateControllerButtonMap() {
