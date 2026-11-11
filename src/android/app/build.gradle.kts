@@ -29,7 +29,7 @@ val downloadedJniLibsPath = "${layout.buildDirectory.get().asFile.path}/download
 android {
     namespace = "org.citra.citra_emu"
 
-    compileSdkVersion = "android-35"
+    compileSdkVersion = "android-37"
     ndkVersion = "27.3.13750724"
 
     compileOptions {

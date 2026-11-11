@@ -45,7 +45,7 @@ class GrantMissingFilesystemPermissionFragment : DialogFragment() {
             }
 
         return MaterialAlertDialogBuilder(requireContext())
-            .setTitle(R.string.filesystem_permission_warning)
+            .setTitle(R.string.missing_permissions)
             .setMessage(R.string.filesystem_permission_lost)
             .setPositiveButton(android.R.string.ok) { _: DialogInterface, _: Int ->
                 requestPermissionFunction()
