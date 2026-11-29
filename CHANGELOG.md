@@ -3,6 +3,14 @@
 Only OpenPak's changes are listed; everything else is upstream Azahar. `git log` stays the
 source of truth. Tags are `vX.Y.Z`; `v*.*.*` publishes a GitHub Release.
 
+## v0.3.5 — 2026-11-29
+
+- Upstream bug fixes cherry-picked from `azahar-emu/azahar`:
+  - Core: kernel `MapProcessMemoryEx` shared page support (#2641), AM behaviour and OOB fixes (#2648), `GetWirelessRebootInfo` fix (#2712), BOSS `GetNsDataHeaderInfo` endianness fix (#2740), NWM UDS `Common::Expected` UB fix (#2770)
+  - Input & Video: SDL joystick lock order fix (#2769), rasterizer cache surface recycling fix (#2889)
+  - Android: secondary display presentation flag filtering (#2751), Android 17+ local network permission request and update crash fix, `getRunningTitleId` segfault fix when system is powered off
+  - Build & Packaging: modern zstd CMake target conflict fix, macOS universal dylib guard
+
 ## v0.3.4 — 2026-11-04
 
 - openpak-client: `X-OpenPak-Client` names the OS; submodule moved to the rewritten client history
