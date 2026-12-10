@@ -40,8 +40,6 @@ SERIALIZE_EXPORT_IMPL(Service::HTTP::SessionData)
 
 namespace Service::HTTP {
 
-#include "ctr-common-1-cert.h"
-#include "ctr-common-1-key.h"
 
 namespace ErrCodes {
 enum {
@@ -2344,13 +2342,8 @@ void HTTP_C::DecryptClCertA() {
     open_mode.read_flag.Assign(1);
     auto file_result = archive.OpenFile(file_path, open_mode, 0);
     if (file_result.Failed()) {
-        LOG_ERROR(Service_HTTP, "ClCertA file missing, using default");
-
-        cert_file_data.resize(ctr_common_1_cert_bin_size);
-        memcpy(cert_file_data.data(), ctr_common_1_cert_bin, cert_file_data.size());
-
-        key_file_data.resize(ctr_common_1_key_bin_size);
-        memcpy(key_file_data.data(), ctr_common_1_key_bin, key_file_data.size());
+        LOG_ERROR(Service_HTTP, "ClCertA system archive missing; dump console NAND system data to enable client certificates");
+        return;
     } else {
         auto romfs = std::move(file_result).Unwrap();
         std::vector<u8> romfs_buffer(romfs->GetSize());
