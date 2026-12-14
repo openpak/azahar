@@ -12,7 +12,7 @@ Automatic cloud save sync on launch/exit is retired (`openpak-client` v0.6.0); u
 
 ## Downloads
 
-No public build yet. The repository contains `.github/workflows/openpak_release.yml` for `v*.*.*` tags, but no public release is published yet while end-to-end online play is still unverified. Check https://github.com/openpak/azahar/releases for any change.
+Early / experimental test builds starting at `v0.3.6` are published via `.github/workflows/openpak_release.yml` at https://github.com/openpak/azahar/releases (end-to-end signed-in online play is not yet verified). Check the releases page for available platform artifacts.
 
 ## Building from source
 

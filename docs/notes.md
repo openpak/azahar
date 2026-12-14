@@ -6,7 +6,7 @@ Azahar for OpenPak is OpenPak's Nintendo 3DS emulator fork, built on [Azahar](ht
 
 The fork integrates `openpak-client` (`v0.6.0`), launch-time OpenPak network profile and CA pinning, zero-dump HLE `frd`/`act` online authentication and NAT probing, HTTP + socket DNS redirection for LLE/NEX traffic, and the shared OpenPak UI/settings across desktop and Android.
 
-**Status:** Early / experimental (desktop source builds tested; live online gameplay unverified; no public downloads yet).
+**Status:** Early / experimental (`v0.3.6` release builds tagged; desktop source builds tested; live signed-in online gameplay unverified).
 
 ## Not affiliated
 
