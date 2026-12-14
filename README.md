@@ -36,3 +36,7 @@ Build steps are upstream's, see the [Azahar wiki](https://github.com/azahar-emu/
 ## Licence
 
 Azahar is licensed under GPL-2.0-or-later, see [license.txt](license.txt). This fork keeps that licence. OpenPak is an independent project and is not affiliated with Nintendo.
+
+## Container user
+
+The standalone room image runs as UID and GID 65532. Check the permissions of mounted room configuration before starting it.
