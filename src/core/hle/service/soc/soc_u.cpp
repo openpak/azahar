@@ -13,12 +13,14 @@
 #include "common/common_types.h"
 #include "common/logging/log.h"
 #include "common/scope_exit.h"
+#include "common/settings.h"
 #include "common/swap.h"
 #include "core/core.h"
 #include "core/hle/ipc_helpers.h"
 #include "core/hle/kernel/shared_memory.h"
 #include "core/hle/result.h"
 #include "core/hle/service/soc/soc_u.h"
+#include "core/openpak_profile.h"
 #include "network/socket_manager.h"
 
 #ifdef _WIN32
@@ -1727,7 +1729,21 @@ void SOC_U::GetHostByName(Kernel::HLERequestContext& ctx) {
     [[maybe_unused]] u32 out_buf_len = rp.Pop<u32>();
     auto host_name = rp.PopStaticBuffer();
 
-    struct hostent* result = ::gethostbyname(reinterpret_cast<char*>(host_name.data()));
+    const char* raw_host = reinterpret_cast<const char*>(host_name.data());
+    const std::size_t host_len = static_cast<std::size_t>(
+        std::find(raw_host, raw_host + host_name.size(), '\0') - raw_host);
+    const std::string host_str(raw_host, host_len);
+    std::string mapped_host;
+    const char* lookup_name = host_str.c_str();
+    if (Settings::values.use_openpak_network.GetValue() && !host_str.empty()) {
+        mapped_host = OpenPakProfile::MapSocketHost(host_str);
+        if (!mapped_host.empty()) {
+            LOG_INFO(Service_SOC, "OpenPak DNS redirect: {} -> {}", host_str, mapped_host);
+            lookup_name = mapped_host.c_str();
+        }
+    }
+
+    struct hostent* result = ::gethostbyname(lookup_name);
 
     IPC::RequestBuilder rb = rp.MakeBuilder(2, 2);
     rb.Push(ResultSuccess);
@@ -2042,7 +2058,24 @@ void SOC_U::GetAddrInfoImpl(Kernel::HLERequestContext& ctx) {
     auto service = rp.PopStaticBuffer();
     auto hints_buff = rp.PopStaticBuffer();
 
-    const char* node_data = node_length > 0 ? reinterpret_cast<const char*>(node.data()) : nullptr;
+    std::string node_str;
+    std::string mapped_node;
+    const char* node_data = nullptr;
+    if (node_length > 0 && !node.empty()) {
+        const size_t max_len = std::min<size_t>(node_length, node.size());
+        const char* raw_node = reinterpret_cast<const char*>(node.data());
+        const size_t actual_len =
+            static_cast<size_t>(std::find(raw_node, raw_node + max_len, '\0') - raw_node);
+        node_str.assign(raw_node, actual_len);
+        node_data = node_str.c_str();
+        if (Settings::values.use_openpak_network.GetValue() && !node_str.empty()) {
+            mapped_node = OpenPakProfile::MapSocketHost(node_str);
+            if (!mapped_node.empty()) {
+                LOG_INFO(Service_SOC, "OpenPak DNS redirect: {} -> {}", node_str, mapped_node);
+                node_data = mapped_node.c_str();
+            }
+        }
+    }
     const char* service_data =
         service_length > 0 ? reinterpret_cast<const char*>(service.data()) : nullptr;
 

@@ -19,18 +19,21 @@
 #else
 #include <arpa/inet.h>
 #endif
+#include <cryptopp/sha.h>
 #include <fmt/format.h>
 #include <httplib.h>
 #include <json.hpp>
-#include <openssl/sha.h>
 
 #include "common/file_util.h"
 #include "common/logging/log.h"
+#include "core/openpak_3ds_identity.h"
 
 namespace OpenPakProfile {
 namespace {
 
 constexpr const char* kPlatform = "3ds";
+constexpr const char* kDefaultServerAddress = "145.241.199.19";
+constexpr const char* kDefaultNatAddress = "145.241.228.207";
 // Two seconds is generous for a request a game must never wait on twice.
 constexpr auto kTimeout = std::chrono::seconds{2};
 
@@ -51,6 +54,44 @@ std::filesystem::path ProfilePath() {
 std::filesystem::path EtagPath() {
     return std::filesystem::path(FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir)) /
            "openpak_network_profile.etag";
+}
+
+std::filesystem::path CaPath() {
+    return std::filesystem::path(FileUtil::GetUserPath(FileUtil::UserPath::ConfigDir)) /
+           "openpak" / "ca.pem";
+}
+
+std::string Sha256Hex(std::string_view data) {
+    std::array<u8, CryptoPP::SHA256::DIGESTSIZE> digest{};
+    CryptoPP::SHA256 sha;
+    sha.CalculateDigest(digest.data(), reinterpret_cast<const u8*>(data.data()), data.size());
+    std::string hex;
+    hex.reserve(digest.size() * 2);
+    for (u8 b : digest) {
+        hex += fmt::format("{:02x}", b);
+    }
+    return hex;
+}
+
+std::string ToLower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
+    return s;
+}
+
+bool IsValidSha256Hex(std::string_view s) {
+    return s.size() == 64 &&
+           std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isxdigit(c) != 0; });
+}
+
+std::string ApiBaseUrl() {
+    std::string base = "https://openpak.org";
+    if (const char* env = getenv("OPENPAK_API")) {
+        std::string candidate = ToLower(env);
+        if (candidate.rfind("https://", 0) == 0 || candidate.rfind("http://127.0.0.1", 0) == 0 ||
+            candidate.rfind("http://localhost", 0) == 0 || candidate.rfind("http://[::1]", 0) == 0)
+            base = env;
+    }
+    return base;
 }
 
 std::string ReadFile(const std::filesystem::path& path) {
@@ -89,11 +130,6 @@ const std::string& AndroidRoots() {
     return roots;
 }
 #endif
-
-std::string ToLower(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) { return std::tolower(c); });
-    return s;
-}
 
 // The ceiling: the verified one from the client library when the frontend has it, else the
 // families every build carried before the ceiling was signed -- frozen, only for builds without
@@ -185,6 +221,42 @@ std::string Validate(const nlohmann::json& doc) {
         }
     }
 
+    if (doc.contains("redirect") && doc["redirect"].is_object() &&
+        doc["redirect"].contains("overrides")) {
+        auto const& overrides = doc["redirect"]["overrides"];
+        if (!overrides.is_object())
+            return "redirect.overrides is not an object";
+        for (auto it = overrides.begin(); it != overrides.end(); ++it) {
+            if (!it.value().is_string() || !AddressUsable(it.value().get<std::string>()))
+                return fmt::format("redirect.overrides[{}] is not a usable literal address",
+                                   it.key());
+        }
+    }
+
+    if (doc.contains("ca")) {
+        if (!doc["ca"].is_object())
+            return "ca is not an object";
+        auto const& ca = doc["ca"];
+        if (!ca.contains("url") || !ca["url"].is_string())
+            return "ca.url is missing or not a string";
+        std::string scheme, host;
+        const std::string ca_url = ca["url"].get<std::string>();
+        if (!SplitURL(ca_url, scheme, host))
+            return "ca.url is unparsable";
+        const std::string host_lower = ToLower(host);
+        const bool loopback =
+            (host_lower == "127.0.0.1" || host_lower == "localhost" || host_lower == "::1");
+        if (scheme == "http" && !loopback)
+            return "ca.url must be https";
+        if (scheme != "https" && scheme != "http")
+            return "ca.url scheme is unsupported";
+        if (!loopback && !NameAllowed(host_lower, Families()))
+            return "ca.url points outside the ceiling";
+        if (!ca.contains("sha256") || !ca["sha256"].is_string() ||
+            !IsValidSha256Hex(ca["sha256"].get<std::string>()))
+            return "ca.sha256 is not a SHA-256 hex digest";
+    }
+
     if (doc.contains("services") && doc["services"].is_array()) {
         for (auto const& entry : doc["services"]) {
             if (!entry.is_object() || !entry.contains("id") || !entry["id"].is_string() ||
@@ -208,6 +280,15 @@ Applied Parse(const nlohmann::json& doc) {
     applied.fetched = true;
     applied.version = doc.value("version", 0);
     applied.source = "fetched";
+    applied.server_address = kDefaultServerAddress;
+    if (doc.contains("server") && doc["server"].is_object() &&
+        doc["server"].contains("address") && doc["server"]["address"].is_string()) {
+        applied.server_address = doc["server"]["address"].get<std::string>();
+    }
+    if (doc.contains("ca") && doc["ca"].is_object()) {
+        applied.ca_url = doc["ca"].value("url", std::string{});
+        applied.ca_sha256 = ToLower(doc["ca"].value("sha256", std::string{}));
+    }
     const std::vector<std::string> families = Families();
     // A name outside the ceiling goes on its own, logged; the rest applies.
     auto inside = [&families](const std::string& name) {
@@ -229,22 +310,17 @@ Applied Parse(const nlohmann::json& doc) {
         if (redirect.contains("never") && redirect["never"].is_array())
             for (auto const& s : redirect["never"])
                 applied.never.push_back(ToLower(s.get<std::string>()));
+        if (redirect.contains("overrides") && redirect["overrides"].is_object())
+            for (auto it = redirect["overrides"].begin(); it != redirect["overrides"].end(); ++it)
+                if (inside(it.key()))
+                    applied.overrides[ToLower(it.key())] = it.value().get<std::string>();
     }
     return applied;
 }
 
 bool FetchOnce(const std::string& etag_sent, std::string& body, std::string& etag_out,
                long& status) {
-    // OPENPAK_API is honoured like the account API's base url: https, or loopback for a local
-    // stack. TLS verification is never disabled — a profile that did not arrive over public
-    // TLS from openpak.org is not a profile.
-    std::string base = "https://openpak.org";
-    if (const char* env = getenv("OPENPAK_API")) {
-        std::string candidate = ToLower(env);
-        if (candidate.rfind("https://", 0) == 0 || candidate.rfind("http://127.0.0.1", 0) == 0 ||
-            candidate.rfind("http://localhost", 0) == 0 || candidate.rfind("http://[::1]", 0) == 0)
-            base = env;
-    }
+    const std::string base = ApiBaseUrl();
 
     httplib::Client client(base);
 #ifdef __ANDROID__
@@ -254,7 +330,10 @@ bool FetchOnce(const std::string& etag_sent, std::string& body, std::string& eta
     client.set_read_timeout(kTimeout);
     client.set_follow_location(false);
 
-    httplib::Headers headers;
+    httplib::Headers headers{
+        {"User-Agent", "OpenPak-Azahar"},
+        {"X-OpenPak-Client", OpenPak3DSIdentity::ClientHeaderValue()},
+    };
     if (!etag_sent.empty())
         headers.emplace("If-None-Match", etag_sent);
 
@@ -283,6 +362,7 @@ void ApplyStoredOrBuiltIn(const std::string& reason) {
                     g_applied = std::move(applied);
                 }
                 LOG_INFO(Service_HTTP, "network profile: cached v{} in use ({})", version, reason);
+                EnsureCaPem();
                 if (const auto hooks = Hooks(); hooks.applied)
                     hooks.applied(stored);
                 return;
@@ -375,6 +455,7 @@ void Refresh() {
         g_applied = applied;
     }
     LOG_INFO(Service_HTTP, "network profile: fetched v{} for {}", applied.version, kPlatform);
+    EnsureCaPem();
     if (const auto hooks = Hooks(); hooks.applied)
         hooks.applied(body);
 }
@@ -384,12 +465,38 @@ Applied Current() {
     return g_applied;
 }
 
-std::string MapHost(const std::string& host) {
-    Applied applied;
-    {
-        std::lock_guard lock(g_mutex);
-        applied = g_applied;
+bool IsInNeverList(const std::string& name, const std::vector<std::string>& never_list) {
+    for (const std::string& never : never_list) {
+        const size_t n = never.size();
+        if (name == never || (name.size() > n && name.compare(name.size() - n, n, never) == 0 &&
+                              name[name.size() - n - 1] == '.'))
+            return true;
     }
+    return false;
+}
+
+std::string RewriteMatchedSuffix(const std::string& name, const std::string& matched_family) {
+    const std::string openpak = ".openpak.org";
+    if (matched_family == openpak)
+        return {};
+
+    // Dev-environment Nintendo suffixes (from NASC_ENV_Dev / slot 3) map straight onto
+    // .openpak.org (e.g. nasc.dev.nintendowifi.net -> nasc.openpak.org) to match Traefik.
+    size_t replace_len = matched_family.size();
+    if (matched_family == ".nintendowifi.net" && name.size() > 21 &&
+        name.ends_with(".dev.nintendowifi.net")) {
+        replace_len = 21;
+    } else if (matched_family == ".nintendo.net" && name.size() > 17 &&
+               name.ends_with(".dev.nintendo.net")) {
+        replace_len = 17;
+    }
+
+    std::string out = name;
+    out.replace(out.size() - replace_len, replace_len, openpak);
+    return out == name ? std::string{} : out;
+}
+
+std::string MapHostWithApplied(const Applied& applied, const std::string& host) {
     if (!applied.fetched)
         return {}; // nothing applied: the caller's compiled-in map is the truth
 
@@ -397,12 +504,8 @@ std::string MapHost(const std::string& host) {
 
     // `never`: these names must reach the real internet. A connection test pointed at
     // OpenPak measures OpenPak.
-    for (const std::string& never : applied.never) {
-        const size_t n = never.size();
-        if (name == never || (name.size() > n && name.compare(name.size() - n, n, never) == 0 &&
-                              name[name.size() - n - 1] == '.'))
-            return {};
-    }
+    if (IsInNeverList(name, applied.never))
+        return {};
 
     // The rewrite: the longest applied family wins; the Nintendo suffix becomes
     // ".openpak.org", which is exactly how the compiled-in map pairs names.
@@ -420,6 +523,8 @@ std::string MapHost(const std::string& host) {
         consider(family);
     const std::vector<std::string> families = Families();
     for (const std::string& exact : applied.exact) {
+        if (name != exact)
+            continue;
         // an exact name rewrites by whatever family it sits under
         for (const std::string& family : families) {
             const size_t n = family.size();
@@ -432,9 +537,156 @@ std::string MapHost(const std::string& host) {
     if (!best || *best == openpak)
         return {};
 
-    std::string out = name;
-    out.replace(out.size() - best->size(), best->size(), openpak);
-    return out == name ? std::string{} : out;
+    return RewriteMatchedSuffix(name, *best);
+}
+
+std::string MapHost(const std::string& host) {
+    Applied applied;
+    {
+        std::lock_guard lock(g_mutex);
+        applied = g_applied;
+    }
+    return MapHostWithApplied(applied, host);
+}
+
+std::string MapSocketHost(const std::string& host) {
+    Applied applied;
+    {
+        std::lock_guard lock(g_mutex);
+        applied = g_applied;
+    }
+    const std::string name = ToLower(host);
+    if (name.empty())
+        return {};
+
+    if (applied.fetched) {
+        if (IsInNeverList(name, applied.never))
+            return {};
+        if (auto it = applied.overrides.find(name); it != applied.overrides.end())
+            return it->second;
+        if (name == "nncs2.app.openpak.org" || name == "nncs2-lp1.n.n.srv.openpak.org") {
+            if (auto it = applied.overrides.find("nncs2.app.nintendowifi.net");
+                it != applied.overrides.end())
+                return it->second;
+        }
+        return MapHostWithApplied(applied, name);
+    }
+
+    if (name == "conntest.nintendowifi.net")
+        return {};
+    if (name == "nncs2.app.nintendowifi.net" || name == "nncs2-lp1.n.n.srv.nintendo.net" ||
+        name == "nncs2.app.openpak.org")
+        return kDefaultNatAddress;
+    if (name.size() > 17 && name.ends_with(".nintendowifi.net"))
+        return RewriteMatchedSuffix(name, ".nintendowifi.net");
+    if (name.size() > 13 && name.ends_with(".nintendo.net"))
+        return RewriteMatchedSuffix(name, ".nintendo.net");
+    return {};
+}
+
+std::string ServerAddress() {
+    std::lock_guard lock(g_mutex);
+    if (g_applied.fetched && !g_applied.server_address.empty())
+        return g_applied.server_address;
+    return kDefaultServerAddress;
+}
+
+std::string NatAddress() {
+    std::lock_guard lock(g_mutex);
+    if (g_applied.fetched) {
+        if (auto it = g_applied.overrides.find("nncs2.app.nintendowifi.net");
+            it != g_applied.overrides.end() && !it->second.empty())
+            return it->second;
+    }
+    return kDefaultNatAddress;
+}
+
+std::string EnsureCaPem() {
+    static std::mutex ca_mutex;
+    std::lock_guard ca_lock(ca_mutex);
+
+    std::string ca_url;
+    std::string ca_sha256;
+    {
+        std::lock_guard lock(g_mutex);
+        ca_url = g_applied.ca_url;
+        ca_sha256 = g_applied.ca_sha256;
+    }
+
+    const std::filesystem::path ca_path = CaPath();
+    const std::string stored = ReadFile(ca_path);
+    if (stored.find("-----BEGIN CERTIFICATE-----") != std::string::npos) {
+        if (ca_sha256.empty() || Sha256Hex(stored) == ca_sha256) {
+            return stored;
+        }
+    }
+
+    std::string url = ca_url.empty() ? "https://openpak.org/api/v1/network/ca.pem" : ca_url;
+    const std::string api_base = ApiBaseUrl();
+    if (url.rfind("https://openpak.org", 0) == 0 && api_base != "https://openpak.org") {
+        url = api_base + url.substr(std::strlen("https://openpak.org"));
+    }
+
+    const std::size_t scheme_end = url.find("://");
+    if (scheme_end == std::string::npos) {
+        return {};
+    }
+    const std::size_t path_pos = url.find('/', scheme_end + 3);
+    const std::string base = path_pos == std::string::npos ? url : url.substr(0, path_pos);
+    const std::string path = path_pos == std::string::npos ? "/api/v1/network/ca.pem"
+                                                           : url.substr(path_pos);
+
+    httplib::Client client(base);
+#ifdef __ANDROID__
+    client.load_ca_cert_store(AndroidRoots().data(), AndroidRoots().size());
+#endif
+    client.set_connection_timeout(kTimeout);
+    client.set_read_timeout(kTimeout);
+    client.set_follow_location(false);
+
+    const httplib::Headers headers{
+        {"User-Agent", "OpenPak-Azahar"},
+        {"X-OpenPak-Client", OpenPak3DSIdentity::ClientHeaderValue()},
+    };
+    const auto result = client.Get(path, headers);
+    if (!result || result->status != 200) {
+        LOG_WARNING(Service_HTTP, "network profile: could not download CA from {} ({})", url,
+                    result ? std::to_string(result->status) : std::string("no answer"));
+        return {};
+    }
+    if (result->body.find("-----BEGIN CERTIFICATE-----") == std::string::npos) {
+        LOG_WARNING(Service_HTTP, "network profile: CA response from {} is not PEM", url);
+        return {};
+    }
+    const std::string got_hash = Sha256Hex(result->body);
+    if (!ca_sha256.empty() && got_hash != ca_sha256) {
+        LOG_WARNING(Service_HTTP, "network profile: CA digest mismatch ({} != {})", ca_sha256,
+                    got_hash);
+        return {};
+    }
+    WriteFile(ca_path, result->body);
+    LOG_INFO(Service_HTTP, "network profile: CA pinned at {}", ca_path.string());
+    return result->body;
+}
+
+bool ApplyJsonForTest(const std::string& body, const std::string& source) {
+    try {
+        auto doc = nlohmann::json::parse(body);
+        if (!Validate(doc).empty())
+            return false;
+        Applied applied = Parse(doc);
+        applied.source = source;
+        std::lock_guard lock(g_mutex);
+        g_applied = std::move(applied);
+        return true;
+    } catch (const nlohmann::json::exception&) {
+        return false;
+    }
+}
+
+void ResetForTest() {
+    std::lock_guard lock(g_mutex);
+    g_applied = Applied{};
 }
 
 std::string StatusLine() {

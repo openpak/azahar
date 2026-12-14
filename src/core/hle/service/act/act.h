@@ -1,4 +1,4 @@
-// Copyright 2016-2025 Citra Emulator Project / Azahar Emulator Project
+// Copyright 2016-2026 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv2 or any later version
 // Refer to the license.txt file included.
 
@@ -51,6 +51,19 @@ public:
         void GetErrorCode(Kernel::HLERequestContext& ctx);
 
         /**
+         * ACT::GetCommonInfo service function.
+         * Inputs:
+         *     1 : Size
+         *     2 : Block ID
+         *     3 : Output Buffer Mapping Translation Header ((Size << 4) | 0xC)
+         *     4 : Output Buffer Pointer
+         * Outputs:
+         *     1 : Result of function, 0 on success, otherwise error code
+         *     2-3 : Output Buffer
+         */
+        void GetCommonInfo(Kernel::HLERequestContext& ctx);
+
+        /**
          * ACT::GetAccountInfo service function.
          * Inputs:
          *     1 : Account slot
@@ -60,12 +73,12 @@ public:
          *     5 : Output Buffer Pointer
          * Outputs:
          *     1 : Result of function, 0 on success, otherwise error code
+         *     2-3 : Output Buffer
          */
         void GetAccountInfo(Kernel::HLERequestContext& ctx);
     };
 
 private:
-    [[maybe_unused]]
     Core::System& system;
 
     template <class Archive>

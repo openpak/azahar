@@ -4,9 +4,9 @@
 
 Azahar for OpenPak is OpenPak's Nintendo 3DS emulator fork, built on [Azahar](https://github.com/azahar-emu/azahar). It is an independent project. Upstream Azahar remains our base, and we merge upstream changes as they land. This is not an official Azahar release.
 
-The fork adds a way to point the emulated console's HTTP traffic at OpenPak, plus the OpenPak sign-in, menu, settings and cloud saves that every OpenPak emulator shares. Everything else is upstream Azahar.
+The fork integrates `openpak-client` (`v0.6.0`), launch-time OpenPak network profile and CA pinning, zero-dump HLE `frd`/`act` online authentication and NAT probing, HTTP + socket DNS redirection for LLE/NEX traffic, and the shared OpenPak UI/settings across desktop and Android.
 
-**Status:** Transitional (kept for now, successor planned, no builds advertised).
+**Status:** Early / experimental (desktop source builds tested; live online gameplay unverified; no public downloads yet).
 
 ## Not affiliated
 
@@ -14,9 +14,9 @@ This is an independent project and is not endorsed by the Azahar project. It is 
 
 ## Known limitations
 
-- Not yet run against a game.
-- No NEX friends or online play, because Azahar has none.
-- The account's 3DS identity is shown in the OpenPak window but is not yet written into the emulated console. The system menu still uses the console's own.
+- Signed-in online gameplay in a 3DS title has not yet been verified end to end.
+- HLE `frd` friend-list and friend-presence queries currently return an empty list.
+- Automatic cloud save sync on launch/exit is retired (`openpak-client` v0.6.0); cloud saves are manual via the OpenPak window.
 - Miiverse and SpotPass panels have no web link, because OpenPak serves Miiverse to consoles only.
 - Invitations and News show placeholder panels.
 
@@ -26,7 +26,7 @@ Issues: https://github.com/openpak/azahar/issues. For anything that is not speci
 
 Security problems: report them privately to the OpenPak maintainers through the contact on https://openpak.org. Please do not open a public issue.
 
-The most useful help right now is a first test of the redirect and cloud saves against real titles, with the log attached. Upstream's contribution notes are preserved in `upstream.md`.
+Upstream's contribution notes are preserved in [upstream.md](upstream.md).
 
 ## License and acknowledgements
 

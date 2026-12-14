@@ -1,99 +1,73 @@
 # Azahar for OpenPak
 
-Fork of upstream Azahar with two additions: a way to point the emulated console at OpenPak, and
-the OpenPak menu, window and settings every OpenPak emulator shares
-(`emulators/prds/openpak-ux-spec.md`, 3DS family). Everything else is upstream, merged as it
-moves. Builds: `vX.Y.Z` tags (`v*.*.*`) publish a GitHub Release
-(`.github/workflows/openpak_release.yml`; the release is created first and each build attaches
-its own file). Not yet run against a game.
+Fork of upstream Azahar adding OpenPak 3DS connectivity — both zero-dump HLE online services
+and real-NAND/LLE HTTP + socket redirection — along with the shared OpenPak menu, window, and
+settings (`openpak-client` `v0.6.0`). Everything else stays aligned with upstream Azahar.
 
-## The connection switch
+Builds: `vX.Y.Z` tags (`v*.*.*`) publish a GitHub Release (`.github/workflows/openpak_release.yml`).
 
-**Configure → General → OpenPak → Connect this emulator to OpenPak** (not while a game runs). It
-is the `use_openpak_network` setting: in `qt-config.ini` it sits in the `[Data Storage]` group,
-next to `use_custom_storage`. When on, the HTTP service maps the Nintendo Network
-hostnames the 3DS uses (account, NASC, conntest, Miiverse, BOSS, eShop SOAP) to their
-`openpak.org` twins before every request, so the system apps reach OpenPak's 3DS adapter and
-content services. Azahar does not emulate NEX friends or online play, so this covers the
-account and content side only.
+## The connection switch and network profile
 
-Since 2026-09-12 the host map is not only compiled in: when the OpenPak network is on,
-`System::Init` fetches the OpenPak **network profile** (`GET
-openpak.org/api/v1/network/profile?platform=3ds`, one conditional GET, two-second timeout —
-emulators/prds/emulator-network-profile-prd.md) and rewrites http_c's map from its redirect
-lists: the longest applied family rewrites the Nintendo suffix to `.openpak.org`, the way the
-compiled-in map pairs names; never-names reach the real internet untouched. A fetched profile
-is rejected whole unless every redirect entry sits inside the compiled-in families, the server
-address is a usable literal and the platform is 3ds; last-known-good beats a fetch, and the
-compiled-in map applies until a profile lands. The fetch runs on its own thread (at launch and
-when a game boots), so neither the UI nor a game ever waits for it. Configure → OpenPak →
-Advanced has **Refresh network settings** (off the UI thread) and the line "Network settings:
-version N, fetched."
+**Configure → General → OpenPak → Connect this emulator to OpenPak** (`use_openpak_network`, stored
+in `qt-config.ini` under `[Data Storage]` on desktop and `config.ini` under `[OpenPak]` on
+Android; locked while a game runs).
 
-## The OpenPak menu, window and settings (UX spec)
+When on, `OpenPakProfile` fetches `GET /api/v1/network/profile?platform=3ds` at launch (and via
+**Refresh network settings** off the UI thread), validates it against the signed client ceiling and
+address rules, caches it to `<ConfigDir>/openpak_network_profile.json` (+ `.etag`), and downloads
+and SHA-256-pins the OpenPak Network CA certificate to `<ConfigDir>/openpak/ca.pem` via
+`OpenPakProfile::EnsureCaPem()`.
 
-- **OpenPak menu**, immediately left of Help (`openpak::qt::AddOpenPakMenu`, from
-  `externals/openpak-client`): *Sign in to OpenPak...* / *Signed in as {name}*, Friends,
-  Invitations, Cloud saves, Mods, News, Status, *OpenPak settings...* (Configure at the OpenPak
-  tab), *OpenPak website*, *Sign out...*. Sign in and sign out wait for the game to stop; with the
-  connection off the header opens the settings.
-- **The OpenPak window** is the library's (`OpenPakAccountDialog`, `Family::N3DS`): Account (the
-  3DS identity rows "Friend code {0}" and the principal id, from `GET /api/v1/me/3ds`), Friends
-  (list, requests, add by friend code), Invitations and News show their not-here panels, Cloud
-  saves, Mods (LayeredFS: one mod per title in `load/mods/<title id>/`, marked `.openpak-mod`; a
-  mod put there by hand is never overwritten), Status.
-- **Sign-in** is the library dialog with a Device name (`[UI/OpenPak] openpak_device_name`), off
-  the UI thread, errors inline; it mints the website token and then asks for the account's 3DS
-  identity. **Sign out** is confirmed and revokes the token. A first interactive launch without
-  a game asks *Connect to OpenPak?* once (`openpak_connect_asked`); signing in from it turns on
-  the connection and cloud sync.
-- **Configure → General → OpenPak** (after Network): the switch, the account row, *Open
-  OpenPak...*, *Sync cloud saves automatically...* (`openpak_cloud_sync`, default on), *Show
-  notifications* and *Notification corner*, and a collapsed Advanced with the Website
-  (`openpak_website`, read at launch) and *Refresh network settings*. These keys live in
-  `qt-config.ini` under `[UI]`, group `OpenPak`.
-- **Toasts** (library toast, 6 s): signed in / out, an expired stored sign-in, cloud save pulled,
-  pushed, push failed and conflict, friends coming online or asking.
+- **Host & socket redirection (`http:C` and `soc:U`):** Rewrites Nintendo suffixes, `redirect.exact`,
+  `redirect.overrides`, and `.dev.nintendowifi.net` / `.dev.nintendo.net` dev hostnames to
+  `.openpak.org` equivalents; entries on `redirect.never` (such as `conntest.nintendowifi.net` when
+  listed) pass through untouched. `soc:U` applies `OpenPakProfile::MapSocketHost` in `GetHostByName`
+  and `GetAddrInfoImpl` so NEX PRUDP/LLE hostname lookups resolve to OpenPak servers.
+- **Empty `ClCertA` guard (`http:C`):** When proprietary NAND `ClCertA` or AES keys are absent (per
+  upstream `#195`), HTTPS requests degrade cleanly to non-mTLS TLS instead of passing null/unparsed
+  client certificates.
+- All requests to `openpak.org` / `.openpak.org` send `X-OpenPak-Client` from
+  `OpenPak3DSIdentity::ClientHeaderValue()` (and `User-Agent: OpenPak-Azahar` on profile/CA fetches).
 
-## Cloud saves
+## Zero-dump HLE online stack (`OpenPak3DSIdentity`, `frd`, `act`)
 
-A 3DS application's save is its SD save folder (`sdmc/Nintendo 3DS/<id>/<id>/title/00040000/
-<low>/data`), synced as SaveSync syncs a folder: under platform `3ds`, keyed by the 16-digit
-title id, with a version marker beside the folder. Before a game boots, the newest cloud copy
-comes down when the local one is not already in step (the old one is kept as
-`data.openpak-backup`) -- at most five seconds, with "Checking cloud save..." and Skip; when the
-game stops the folder goes up off the UI thread, and closing the emulator waits for it. A local
-and a cloud save that never met are a conflict: the game starts on the local save, a toast says
-so, automatic sync for it pauses, and the Cloud saves page's *Resolve...* chooses.
+Azahar can authenticate and obtain NEX/service tokens without a real-NAND dump:
 
-## Not yet
+- **Persisted 3DS identity (`<ConfigDir>/openpak_3ds_identity.json`, mode `0600`):** Fetched from
+  `GET /api/v1/me/3ds` on sign-in (`pid`, `friend_code`, `username`, `nex_password`, `password_cache`
+  -> 64-char hex, `mii_name`, `mii_data`, `country`, `language`). `PrincipalIdToFriendCode` /
+  `FriendCodeToPrincipalId` implement 3DS SHA-1 friend-code math.
+- **Persistent synthetic console device (`<ConfigDir>/openpak_3ds_device.json`):** Used whenever
+  dumped NAND `LocalFriendCodeSeedB` / `SecureInfoA` are absent; generates an LFCS-shaped `0x110`-byte
+  `fcdcert`, `'C'`-prefixed serial (`CW...`), and Nintendo OUI MAC (`001b7a...`).
+- **HLE Friends (`frd:u` / `frd:a`):** Implements NASC `LOGIN` (system friends title
+  `0004013000003202` / GSID `00003200` and game `RequestGameAuthentication`) and `SVCLOC`
+  (`RequestServiceLocator`) over HTTPS to `nasc.openpak.org/ac` verified against pinned `ca.pem`,
+  using NASC Base64 (`.`, `-`, `*`) + URL encoding (`*` -> `%2A`) and verbatim `token` /
+  `servicetoken` forwarding; schedules async IPC completion events via `Core::Timing` on `core_id = 0`;
+  runs portable UDP NNCS NAT checks (`10025`/`10125`) for `DetectNatProperties`, `GetNatProperties`,
+  and `GetExtendedNatProperties` (`0x0036`); and returns persisted identity, Mii, password, and
+  caller title ID.
+- **HLE Account (`act:u` / `act:a`):** Registers `GetCommonInfo (0x0005)` and `GetAccountInfo (0x0006)`
+  DataBlocks backed by `OpenPak3DSIdentity` and device state.
 
-- The 3DS identity is shown, not yet written into the emulated console (NASC credentials and
-  the friend seed); the system menu still uses the console's own.
-- The Wii U/3DS Miiverse and SpotPass panels carry no link: OpenPak serves Miiverse to consoles
-  only, and there is no web Miiverse to open.
+## The OpenPak menu, window, and Android (`openpak-client` v0.6.0)
 
-Server side: the OpenPak network (`account`, `nn-account`, `nn-friends`, `nn-nncs`, `nn-boss`,
-`nn-juxtaposition`, `nn-soap` for Wii U and 3DS; `nn-wfc` for Wii and DS) answers both the
-Nintendo names and the `openpak.org` names behind one TLS front.
+- **Sign-in & 2FA:** Desktop Qt (`src/citra_qt/openpak_host.cpp`) supports `SignInAccountOnly` plus
+  two-factor authentication via `SetTwoFactorSubmitter` (`SignInAccountOnlySecondFactor`), persisting
+  the 3DS identity on success and clearing it on sign-out.
+- **OpenPak window:** Account (3DS Friend Code + PID), Friends, Cloud saves (manual upload/download),
+  Mods (`load/mods/<title id>/`, one mod per title), Status, and placeholder panels for Invitations
+  and News.
+- **Cloud saves:** Automatic save upload/download around game launch/exit is retired per
+  `openpak-client` v0.6.0 (`ALPHA-24`); the legacy `cloud_sync` UI toggle is hidden while keeping
+  config compatibility, and manual cloud saves remain available in the OpenPak window.
+- **Android (`src/android/app/src/main/jni/openpak_native.cpp`):** Mirrors identity persistence,
+  retired auto-sync removal, `OpenPakProfile::ServerAddress()` NAT targeting, and profile/CA caching.
 
-## Android
+## Current limits
 
-The same structure and words in native Compose screens (`features/openpak`, UX spec §4), over a
-JNI bridge to openpak-client (`jni/openpak_native.cpp`):
-
-- **Entry points:** the first row of the home Settings tab ("OpenPak", who is signed in), an
-  OpenPak entry in the in-game drawer, and an OpenPak section in Settings: *Connect this emulator
-  to OpenPak* (`use_openpak_network`, no longer hidden on Android; not while a game runs), the
-  account row, *Open OpenPak*, cloud sync, *Show notifications*, *Refresh network settings*
-  with its status line. On Android these keys live in `config.ini` under `[OpenPak]`.
-- **Screens:** the OpenPak home (identity card or Sign in card, the seven sections), Account
-  with the 3DS identity, Friends (add, requests, remove, block), the Invitations and News
-  panels, Cloud saves with the conflict sheet, the Mods catalogue (no install yet), Status, a
-  full-screen sign-in and the one-time connect screen.
-- **Cloud saves around a run** as on desktop: pull before boot (five seconds, Skip), push after
-  the game stops. Results and friend events show as 6 s Snackbars; a friend request also posts
-  a notification on the "OpenPak" channel. The Google Play build has no all-files access, so it
-  lists cloud saves but cannot sync them.
-- The network profile is cached through FileUtil (the user folder is a storage-access path on
-  Android) and fetched with the phone's own public roots.
+- Signed-in end-to-end 3DS game matchmaking against live production servers still depends on the
+  matching `nn-account` server deployment and live title testing.
+- HLE `frd` friends-list queries (`GetFriendKeyList`, friend presences) remain empty/stubbed.
+- Miiverse and SpotPass panels have no web link.

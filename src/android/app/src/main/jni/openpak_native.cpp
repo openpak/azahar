@@ -42,6 +42,7 @@
 #include "common/settings.h"
 #include "core/file_sys/archive_source_sd_savedata.h"
 #include "core/loader/loader.h"
+#include "core/openpak_3ds_identity.h"
 #include "core/openpak_profile.h"
 #include "jni/android_common/android_common.h"
 #include "jni/id_cache.h"
@@ -56,23 +57,12 @@ namespace SaveSync = OpenPak::SaveSync;
 constexpr char PLATFORM[] = "3ds";
 
 // What the Kotlin side words: OpenPakNotifier's kinds.
-enum class Event : jint {
-    Pulled = 0,
-    Conflict = 1,
-    Pushed = 2,
-    PushFailed = 3,
-};
-
-std::atomic<bool> g_cloud_sync{true};
+std::atomic<bool> g_cloud_sync{false};
 std::atomic<bool> g_notifications{true};
 
 jclass s_notifier_class = nullptr;
 jmethodID s_notifier_notify = nullptr;
 jmethodID s_notifier_checking = nullptr;
-
-std::string TitleHex(u64 title_id) {
-    return fmt::format("{:016x}", title_id);
-}
 
 // Only 3DS applications have a save of their own on the SD card (title id 00040000xxxxxxxx).
 bool IsApplication(u64 title_id) {
@@ -101,22 +91,8 @@ std::filesystem::path SaveFolder(u64 title_id) {
     return native.empty() ? std::filesystem::path{} : std::filesystem::path(native);
 }
 
-bool SyncWanted() {
-    return g_cloud_sync.load() && Account::HasBearer();
-}
-
-// The account's 3DS identity (GET /api/v1/me/3ds): what nn-account minted for it on first
-// sight. Kept for the Account and Status screens and the sign-in message.
-struct Identity {
-    std::string friend_code;
-    u64 pid = 0;
-    std::string username;
-};
-std::mutex g_identity_mutex;
-std::optional<Identity> g_identity;
-
 // Blocking, network.
-std::optional<Identity> FetchIdentity() {
+std::optional<OpenPak3DSIdentity::Identity> FetchIdentity() {
     const std::string bearer = Account::GetBearer();
     if (bearer.empty()) {
         return std::nullopt;
@@ -133,58 +109,24 @@ std::optional<Identity> FetchIdentity() {
                     result ? std::to_string(result->status) : std::string("no answer"));
         return std::nullopt;
     }
-    try {
-        const auto doc = json::parse(result->body);
-        Identity identity;
-        identity.friend_code = doc.value("friend_code", std::string{});
-        identity.pid = doc.value("pid", static_cast<u64>(0));
-        identity.username = doc.value("username", std::string{});
-        std::lock_guard lock(g_identity_mutex);
-        g_identity = identity;
-        return identity;
-    } catch (const json::exception& e) {
-        LOG_WARNING(Frontend, "OpenPak: the 3DS identity did not parse ({})", e.what());
+    auto identity = OpenPak3DSIdentity::ParseFromJson(result->body);
+    if (!identity) {
+        LOG_WARNING(Frontend, "OpenPak: the 3DS identity did not parse");
         return std::nullopt;
     }
+    OpenPak3DSIdentity::Set(*identity);
+    return identity;
 }
 
-json IdentityJson(const std::optional<Identity>& identity) {
+json IdentityJson(const std::optional<OpenPak3DSIdentity::Identity>& identity) {
     if (!identity) {
         return json{{"ok", false}};
     }
     return json{{"ok", true},
-                {"friend_code", identity->friend_code},
+                {"friend_code", identity->friend_code_str},
                 {"pid", identity->pid == 0 ? std::string{} : std::to_string(identity->pid)},
                 {"username", identity->username}};
 }
-
-void NotifyApp(Event event, const std::string& title_hex, const std::string& detail) {
-    if (!s_notifier_class || !g_notifications.load()) {
-        return;
-    }
-    JNIEnv* env = IDCache::GetEnvForThread();
-    env->CallStaticVoidMethod(s_notifier_class, s_notifier_notify, static_cast<jint>(event),
-                              ToJString(env, title_hex), ToJString(env, detail));
-}
-
-void ShowChecking(bool show) {
-    if (!s_notifier_class) {
-        return;
-    }
-    JNIEnv* env = IDCache::GetEnvForThread();
-    env->CallStaticVoidMethod(s_notifier_class, s_notifier_checking, show ? JNI_TRUE : JNI_FALSE);
-}
-
-// This run's title, captured before boot so the push on stop cannot race the teardown.
-struct Run {
-    u64 title_id = 0;
-    std::filesystem::path save_dir;
-    bool booted = false;
-    bool conflict = false;             // both sides have a save: automatic sync waits
-    std::optional<Event> pull_message; // said once the core runs
-};
-std::mutex s_run_mutex;
-std::optional<Run> s_run;
 
 // The pull in flight, shared with the thread that runs it: the emulation thread stops waiting
 // after five seconds or on Skip, and the pull then leaves the local save alone.
@@ -273,137 +215,16 @@ jstring Text(JNIEnv* env, const json& value) {
 
 namespace OpenPakNative {
 
-void SetOptions(bool cloud_sync, bool notifications) {
-    g_cloud_sync = cloud_sync;
+void SetOptions(bool, bool notifications) {
+    g_cloud_sync = false;
     g_notifications = notifications;
 }
 
-void BeforeBoot(const std::string& filepath) {
-    {
-        std::lock_guard lock(s_run_mutex);
-        s_run.reset();
-    }
-    // Artic Base streams the game from a console, whose save stays there.
-    if (!SyncWanted() || filepath.starts_with("articbase://")) {
-        return;
-    }
-    u64 title_id = 0;
-    {
-        const auto loader = Loader::GetLoader(filepath);
-        if (!loader || loader->ReadProgramId(title_id) != Loader::ResultStatus::Success) {
-            return;
-        }
-    }
-    Run run;
-    run.title_id = title_id;
-    run.save_dir = SaveFolder(title_id);
-    if (run.save_dir.empty()) {
-        return;
-    }
+void BeforeBoot(const std::string&) {}
 
-    auto pull = std::make_shared<Pull>();
-    {
-        std::lock_guard lock(s_pull_mutex);
-        s_pull = pull;
-    }
-    ShowChecking(true);
-    std::thread([pull, dir = run.save_dir, id = run.title_id] {
-        SaveSync::PullOutcome outcome = SaveSync::PullOutcome::Nothing;
-        try {
-            outcome = SaveSync::PullBeforeLaunch(dir, id, [pull] { return pull->wanted.load(); });
-        } catch (const std::exception& e) {
-            LOG_WARNING(Frontend, "OpenPak: save pull {:016X} failed: {}", id, e.what());
-        }
-        std::lock_guard lock(pull->mutex);
-        pull->outcome = outcome;
-        pull->done = true;
-        pull->cv.notify_all();
-    }).detach();
+void AfterBoot() {}
 
-    // Never block a launch: five seconds at most, and Skip ends the wait at once.
-    {
-        std::unique_lock lock(pull->mutex);
-        pull->cv.wait_for(lock, std::chrono::seconds(5),
-                          [&] { return pull->done || pull->skipped; });
-        if (pull->done) {
-            if (pull->outcome == SaveSync::PullOutcome::Pulled) {
-                LOG_INFO(Frontend, "OpenPak: cloud save applied for {:016X}", run.title_id);
-                run.pull_message = Event::Pulled;
-            } else if (pull->outcome == SaveSync::PullOutcome::BothExist) {
-                // Starts on the local save; automatic sync for this title waits for the choice.
-                run.pull_message = Event::Conflict;
-                run.conflict = true;
-            }
-        } else {
-            pull->wanted = false;
-            LOG_INFO(Frontend, "OpenPak: save pull {:016X}: not waiting any longer, booting local",
-                     run.title_id);
-        }
-    }
-    {
-        std::lock_guard lock(s_pull_mutex);
-        s_pull.reset();
-    }
-    ShowChecking(false);
-
-    std::lock_guard lock(s_run_mutex);
-    s_run = std::move(run);
-}
-
-void AfterBoot() {
-    std::optional<Event> message;
-    std::string title;
-    {
-        std::lock_guard lock(s_run_mutex);
-        if (!s_run) {
-            return;
-        }
-        s_run->booted = true;
-        message = s_run->pull_message;
-        title = TitleHex(s_run->title_id);
-        s_run->pull_message.reset();
-    }
-    if (message) {
-        NotifyApp(*message, title, {});
-    }
-}
-
-void AfterShutdown() {
-    std::optional<Run> run;
-    {
-        std::lock_guard lock(s_run_mutex);
-        std::swap(run, s_run);
-    }
-    // Not booted: the core never ran (the load failed), so there is nothing new to send.
-    if (!run || !run->booted || run->conflict || !SyncWanted()) {
-        return;
-    }
-    std::vector<u8> zip;
-    try {
-        zip = SaveSync::CaptureOnExit(run->save_dir, run->title_id);
-    } catch (const std::exception& e) {
-        LOG_WARNING(Frontend, "OpenPak: save capture {:016X} failed: {}", run->title_id, e.what());
-        return;
-    }
-    if (zip.empty()) {
-        return;
-    }
-    std::thread([run = std::move(*run), zip = std::move(zip)]() mutable {
-        std::string error;
-        try {
-            error = SaveSync::PushCaptured(run.save_dir, run.title_id, std::move(zip));
-        } catch (const std::exception& e) {
-            error = e.what();
-        }
-        if (error.empty()) {
-            LOG_INFO(Frontend, "OpenPak: save pushed for {:016X}", run.title_id);
-            NotifyApp(Event::Pushed, TitleHex(run.title_id), {});
-        } else {
-            LOG_WARNING(Frontend, "OpenPak: save push {:016X} failed: {}", run.title_id, error);
-            NotifyApp(Event::PushFailed, TitleHex(run.title_id), error);
-        }
-    }).detach();
-}
+void AfterShutdown() {}
 
 } // namespace OpenPakNative
 
@@ -432,6 +253,7 @@ JNIEXPORT void JNICALL Java_org_citra_citra_1emu_features_openpak_model_OpenPakN
         openpak::Platform::SetDirectories(GetJString(env, jconfig_dir),
                                           GetJString(env, jcache_dir));
         openpak::Platform::SetClient("azahar", Common::g_build_version);
+        OpenPak3DSIdentity::LoadFromDisk();
         Api::SetSavesPlatform(PLATFORM);
         const std::string device = GetJString(env, jdevice);
         Api::SetSaveDevice(device);
@@ -484,7 +306,7 @@ JNIEXPORT jstring JNICALL Java_org_citra_citra_1emu_features_openpak_model_OpenP
     const auto identity = FetchIdentity();
     return Text(env, json{{"ok", true},
                           {"name", name},
-                          {"linked", identity && !identity->friend_code.empty()}});
+                          {"linked", identity && !identity->friend_code_str.empty()}});
 }
 
 // Network: presence ends now; the token is forgotten here and revoked on the server.
@@ -492,10 +314,7 @@ JNIEXPORT void JNICALL
 Java_org_citra_citra_1emu_features_openpak_model_OpenPakNative_signOut(JNIEnv*, jclass) {
     const std::string bearer = Account::GetBearer();
     Account::Clear();
-    {
-        std::lock_guard lock(g_identity_mutex);
-        g_identity.reset();
-    }
+    OpenPak3DSIdentity::Clear();
     if (!bearer.empty()) {
         Api::RevokeToken(bearer);
     }
@@ -506,6 +325,9 @@ JNIEXPORT jstring JNICALL
 Java_org_citra_citra_1emu_features_openpak_model_OpenPakNative_profile(JNIEnv* env, jclass) {
     const Api::Profile p = Api::GetProfile();
     if (!p.ok) {
+        if (!Account::HasBearer()) {
+            OpenPak3DSIdentity::Clear();
+        }
         return Text(env,
                     json{{"ok", false}, {"error", p.error}, {"signed_in", Account::HasBearer()}});
     }
@@ -525,11 +347,7 @@ Java_org_citra_citra_1emu_features_openpak_model_OpenPakNative_profile(JNIEnv* e
 JNIEXPORT jstring JNICALL
 Java_org_citra_citra_1emu_features_openpak_model_OpenPakNative_identity(JNIEnv* env, jclass,
                                                                          jboolean jrefresh) {
-    std::optional<Identity> identity;
-    {
-        std::lock_guard lock(g_identity_mutex);
-        identity = g_identity;
-    }
+    std::optional<OpenPak3DSIdentity::Identity> identity = OpenPak3DSIdentity::Current();
     if (jrefresh || !identity) {
         identity = FetchIdentity();
     }
@@ -757,7 +575,7 @@ Java_org_citra_citra_1emu_features_openpak_model_OpenPakNative_testConnection(JN
     if (const auto ping = Api::PingBackend()) {
         out["ping_ms"] = *ping;
     }
-    if (const auto targets = openpak::nat::Targets({})) {
+    if (const auto targets = openpak::nat::Targets(OpenPakProfile::ServerAddress())) {
         const openpak::nat::Result nat = openpak::nat::Run(targets->first, targets->second);
         out["nat"] = std::string(1, nat.Type());
     }

@@ -2,15 +2,17 @@
 
 ## Connecting to OpenPak
 
-Create an account at https://openpak.org. In the emulator, use the OpenPak menu (left of Help) to sign in, then turn on the connection switch under Configure, General, OpenPak. The connection cannot be changed while a game is running. A first interactive launch asks once whether to connect.
+Create an account at https://openpak.org. In the emulator, use the OpenPak menu (left of Help) to sign in (two-factor authentication supported), then turn on the connection switch under **Configure → General → OpenPak**. The connection cannot be changed while a game is running. A first interactive launch asks once whether to connect.
 
-You must supply your own 3DS games and any console data you need, dumped from hardware you own. OpenPak provides none and never will.
+- **Zero-dump HLE mode:** Works without dumped 3DS NAND certificates or AES keys; Azahar persists your OpenPak 3DS identity and a synthetic local device profile automatically.
+- **Real-NAND / LLE mode (optional):** Place your own console-dumped `ClCertA` and `keys.txt` in Azahar's `sysdata` directory if running LLE system modules.
+- **Game content:** You must supply your own 3DS games and any console data you choose to dump from hardware you own. OpenPak provides none and never will.
 
-Azahar does not emulate NEX, so friends and online play are not available. This fork covers the account and content side only.
+Automatic cloud save sync on launch/exit is retired (`openpak-client` v0.6.0); use the **Cloud saves** page in the OpenPak account window for manual uploads/downloads.
 
 ## Downloads
 
-No public build yet. Release tags exist and the repository has a release workflow, but no release has been published and none is advertised while this fork is transitional. Check https://github.com/openpak/azahar/releases for any change.
+No public build yet. The repository contains `.github/workflows/openpak_release.yml` for `v*.*.*` tags, but no public release is published yet while end-to-end online play is still unverified. Check https://github.com/openpak/azahar/releases for any change.
 
 ## Building from source
 
@@ -18,5 +20,6 @@ Build instructions are upstream's: see the Azahar wiki page "Building From Sourc
 
 OpenPak-specific notes:
 
-- Clone with submodules (`git clone --recursive`). The fork adds a submodule, `externals/openpak-client`, which is currently a private repository. Without access to it the OpenPak code does not build, so outside contributors cannot yet build this fork as it stands.
+- Clone with submodules (`git clone --recursive`) so `externals/openpak-client` is checked out.
+- On Linux desktop builds, build with `-DENABLE_SDL2=ON` (used cleanly alongside `-Werror`).
 - Release builds run from `v*.*.*` tags through `.github/workflows/openpak_release.yml`.

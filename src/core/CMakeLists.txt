@@ -42,6 +42,8 @@ add_library(citra_core STATIC EXCLUDE_FROM_ALL
     dumping/backend.h
     dumping/ffmpeg_backend.cpp
     dumping/ffmpeg_backend.h
+    openpak_3ds_identity.cpp
+    openpak_3ds_identity.h
     openpak_profile.cpp
     openpak_profile.h
     file_sys/archive_artic.cpp

@@ -3,6 +3,16 @@
 Only OpenPak's changes are listed; everything else is upstream Azahar. `git log` stays the
 source of truth. Tags are `vX.Y.Z`; `v*.*.*` publishes a GitHub Release.
 
+## Unreleased
+
+- Zero-dump 3DS HLE online path: added `OpenPak3DSIdentity` persisted identity (`GET /api/v1/me/3ds`, SHA-1 friend codes, `password_cache` hex decoding) and persistent synthetic console device generation (`fcdcert`, `'C'` serial, `001b7a` MAC) when NAND dumps are absent.
+- `OpenPakProfile`: added `server_address`, `ca.{url,sha256}` validation and SHA-256-pinned `<ConfigDir>/openpak/ca.pem` (`EnsureCaPem()`), `redirect.overrides`, `exact` matching fix, `.dev.nintendowifi.net`/`.dev.nintendo.net` -> `.openpak.org` collapsing, `MapSocketHost()`, `ServerAddress()`, `NatAddress()`, and `X-OpenPak-Client` / `User-Agent` headers.
+- HLE `frd:u` / `frd:a`: implemented NASC `LOGIN` & `SVCLOC` requests against `nasc.openpak.org/ac` with pinned `ca.pem`, async completion callbacks via `Core::Timing`, UDP NNCS NAT probing (`10025`/`10125`), and `0x0036` `GetExtendedNatProperties`.
+- HLE `act:u` / `act:a`: added `GetCommonInfo` (`0x0005`) and `GetAccountInfo` (`0x0006`) DataBlocks backed by OpenPak 3DS identity and device state.
+- Real-NAND LLE & HTTP fixes: added `soc:U` DNS rewriting in `GetHostByName` / `GetAddrInfoImpl` and safe non-mTLS fallback in `http:C` when `ClCertA` is empty or unparsed.
+- `openpak-client` updated to `v0.6.0` (`4160159`): added 2FA sign-in callback on Qt, removed retired auto-sync pull/push hooks across desktop Qt and Android JNI, and aligned Android `openpak_native.cpp` identity/NAT behavior.
+- Tests: added Catch2 `[core][openpak]` unit tests in `src/tests/core/openpak.cpp`.
+
 ## v0.3.5 — 2026-11-29
 
 - Upstream bug fixes cherry-picked from `azahar-emu/azahar`:

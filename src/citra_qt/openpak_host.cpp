@@ -5,31 +5,18 @@
 #include "citra_qt/openpak_host.h"
 
 #include <algorithm>
-#include <atomic>
-#include <chrono>
-#include <condition_variable>
 #include <filesystem>
 #include <memory>
-#include <mutex>
 #include <optional>
-#include <set>
 #include <thread>
 
 #include <QApplication>
 #include <QCoreApplication>
-#include <QDialog>
-#include <QDialogButtonBox>
-#include <QEventLoop>
-#include <QLabel>
 #include <QMainWindow>
 #include <QMenuBar>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
-#include <QPointer>
-#include <QProgressBar>
-#include <QTimer>
-#include <QVBoxLayout>
 
 #include <fmt/format.h>
 #include <httplib.h>
@@ -47,7 +34,6 @@
 #include <openpak/qt/prompts.h>
 #include <openpak/qt/sign_in_dialog.h>
 #include <openpak/qt/toast.h>
-#include <openpak/save_sync.h>
 
 #include "citra_qt/uisettings.h"
 #include "common/file_util.h"
@@ -55,6 +41,7 @@
 #include "common/scm_rev.h"
 #include "common/settings.h"
 #include "core/file_sys/archive_source_sd_savedata.h"
+#include "core/openpak_3ds_identity.h"
 #include "core/openpak_profile.h"
 
 namespace OpenPakQt {
@@ -87,15 +74,6 @@ std::filesystem::path SaveFolder(u64 title_id) {
     return std::filesystem::path(path);
 }
 
-// The account's 3DS identity (GET /api/v1/me/3ds): what nn-account minted for it on first sight.
-struct Identity {
-    std::string friend_code;
-    u64 pid = 0;
-    std::string username;
-};
-std::mutex g_identity_mutex;
-std::optional<Identity> g_identity;
-
 // Blocking, network: call off the UI thread.
 void FetchIdentity() {
     const std::string bearer = Common::OpenPakAccount::GetBearer();
@@ -114,22 +92,12 @@ void FetchIdentity() {
                     result ? std::to_string(result->status) : std::string("no answer"));
         return;
     }
-    try {
-        const auto doc = nlohmann::json::parse(result->body);
-        Identity identity;
-        identity.friend_code = doc.value("friend_code", std::string{});
-        identity.pid = doc.value("pid", static_cast<u64>(0));
-        identity.username = doc.value("username", std::string{});
-        std::lock_guard lock(g_identity_mutex);
-        g_identity = identity;
-    } catch (const nlohmann::json::exception& e) {
-        LOG_WARNING(Frontend, "OpenPak: the 3DS identity did not parse ({})", e.what());
+    auto identity = OpenPak3DSIdentity::ParseFromJson(result->body);
+    if (!identity) {
+        LOG_WARNING(Frontend, "OpenPak: the 3DS identity did not parse");
+        return;
     }
-}
-
-std::optional<Identity> CurrentIdentity() {
-    std::lock_guard lock(g_identity_mutex);
-    return g_identity;
+    OpenPak3DSIdentity::Set(std::move(*identity));
 }
 
 // The ".../title/00040000/xxxxxxxx/data" of an application, keyed in the cloud by its title id.
@@ -145,13 +113,13 @@ public:
         return openpak::qt::Family::N3DS;
     }
     QString ConsoleIdentity() const override {
-        const auto identity = CurrentIdentity();
-        if (!identity || (identity->friend_code.empty() && identity->pid == 0)) {
+        const auto identity = OpenPak3DSIdentity::Current();
+        if (!identity || (identity->friend_code_str.empty() && identity->pid == 0)) {
             return {};
         }
         QStringList rows;
-        if (!identity->friend_code.empty()) {
-            rows << Tr("Friend code %1").arg(QString::fromStdString(identity->friend_code));
+        if (!identity->friend_code_str.empty()) {
+            rows << Tr("Friend code %1").arg(QString::fromStdString(identity->friend_code_str));
         }
         if (identity->pid != 0) {
             rows << Tr("PID %1").arg(identity->pid);
@@ -159,7 +127,7 @@ public:
         return rows.join(QLatin1Char('\n'));
     }
     QString ConsoleLink() const override {
-        const auto identity = CurrentIdentity();
+        const auto identity = OpenPak3DSIdentity::Current();
         return identity && !identity->username.empty()
                    ? Tr("Linked as %1").arg(QString::fromStdString(identity->username))
                    : QString{};
@@ -262,16 +230,14 @@ public:
         return OpenPakOn();
     }
     bool CloudSyncEnabled() const override {
-        return UISettings::values.openpak_cloud_sync.GetValue();
+        return false;
     }
-    void SetCloudSyncEnabled(bool enabled) override {
-        UISettings::values.openpak_cloud_sync = enabled;
-    }
+    void SetCloudSyncEnabled(bool) override {}
     std::string ServerIp() const override {
-        return {};
+        return OpenPakProfile::ServerAddress();
     }
     std::string NatIp() const override {
-        return {};
+        return OpenPakProfile::NatAddress();
     }
     void SetGuestInputSuspended(bool) override {}
     openpak::qt::Navigation* CreateNavigation(QObject*) override {
@@ -292,11 +258,6 @@ AzaharHost* g_host = nullptr;
 OpenPakToast* g_toast = nullptr;
 openpak::qt::FriendNotifier* g_friends = nullptr;
 std::optional<QPixmap> g_avatar;
-std::set<u64> g_paused; // titles whose automatic sync waits for a conflict to be resolved
-// Pushes in flight, so the exit can wait for them.
-std::mutex g_pushes_mutex;
-std::condition_variable g_pushes_cv;
-int g_pushes = 0;
 
 // Toasts belong to the UI thread; this may be called from any.
 void Toast(const QString& text, Kind kind) {
@@ -315,12 +276,6 @@ void Toast(const QString& text, Kind kind) {
 void AzaharHost::NetworkRedirectsChanged() {
     Toast(openpak::qt::RedirectsChangedText(openpak::qt::RedirectsApplied::AtGameStart),
           Kind::Account);
-}
-
-QString NameOf(u64 title_id) {
-    const QString name =
-        g_host ? g_host->ResolveGameName(fmt::format("{:016x}", title_id), {}) : QString{};
-    return name.isEmpty() ? QString::fromStdString(fmt::format("{:016X}", title_id)) : name;
 }
 
 void LoadAvatar() {
@@ -370,6 +325,7 @@ void CheckStoredSignIn() {
             qApp,
             [profile] {
                 if (!profile->ok && !SignedIn()) {
+                    OpenPak3DSIdentity::Clear();
                     Toast(Tr("The OpenPak sign-in for %1 has expired. Sign in again from the "
                              "OpenPak menu.")
                               .arg(QStringLiteral("Azahar")),
@@ -413,6 +369,7 @@ void Init(QMainWindow* window, Hooks hooks) {
     const std::filesystem::path cache_dir = FileUtil::GetUserPath(FileUtil::UserPath::CacheDir);
     openpak::Platform::SetDirectories(config_dir, cache_dir / "openpak");
     openpak::Platform::SetClient("azahar", Common::g_build_version);
+    OpenPak3DSIdentity::LoadFromDisk();
     // The website is read once, before the first request (the library keeps it for the run).
     if (const std::string website = UISettings::values.openpak_website.GetValue();
         !website.empty()) {
@@ -520,12 +477,22 @@ bool ShowSignIn(QWidget* parent) {
         }
         return error;
     });
+    dialog.SetTwoFactorSubmitter([](QString challenge, QString code_or_recovery, QString email,
+                                    QString device_name) {
+        Api::SetDeviceName(device_name.toStdString());
+        const QString error = openpak::qt::SignInAccountOnlySecondFactor(
+            challenge, code_or_recovery, email, device_name);
+        if (error.isEmpty()) {
+            FetchIdentity();
+        }
+        return error;
+    });
     if (dialog.exec() != QDialog::Accepted || !SignedIn()) {
         return false;
     }
     UISettings::values.openpak_device_name = dialog.DeviceName().toStdString();
-    const auto identity = CurrentIdentity();
-    Toast(identity && !identity->friend_code.empty()
+    const auto identity = OpenPak3DSIdentity::Current();
+    Toast(identity && !identity->friend_code_str.empty()
               ? Tr("Signed in as %1, and this console is now linked to your account.")
                     .arg(AccountName())
               : Tr("Signed in as %1.").arg(AccountName()),
@@ -540,11 +507,8 @@ bool ShowSignIn(QWidget* parent) {
 
 void SignOut() {
     openpak::qt::SignOutAndRevoke();
+    OpenPak3DSIdentity::Clear();
     g_avatar.reset();
-    {
-        std::lock_guard lock(g_identity_mutex);
-        g_identity.reset();
-    }
     Toast(Tr("Signed out of OpenPak."), Kind::Account);
     if (g_friends) {
         g_friends->Reset();
@@ -569,9 +533,7 @@ void MaybeAskToConnect() {
         return;
     }
     if (ShowSignIn(g_host->main_window)) {
-        // Signing in from the prompt turns on the connection and cloud sync.
         Settings::values.use_openpak_network = true;
-        UISettings::values.openpak_cloud_sync = true;
         OpenPakProfile::FetchAtLaunch();
     }
 }
@@ -591,130 +553,18 @@ void RefreshNetwork(std::function<void()> done) {
     }).detach();
 }
 
-void BeforeBoot(u64 title_id, const QString& title_name) {
+void BeforeBoot(u64 title_id, const QString&) {
     if (g_host) {
         g_host->running_title = title_id;
     }
-    if (!IsApplication(title_id) || !SignedIn() ||
-        !UISettings::values.openpak_cloud_sync.GetValue()) {
-        return;
-    }
-    const std::filesystem::path folder = SaveFolder(title_id);
-
-    // The pull runs on a worker; this (UI) thread keeps drawing in a local event loop and gives
-    // up after five seconds or on Skip. still_wanted is asked once more before anything is
-    // written, so a pull that lands after the ceiling touches nothing.
-    struct Wait {
-        std::atomic<bool> wanted{true};
-        std::atomic<bool> done{false};
-        OpenPak::SaveSync::PullOutcome result = OpenPak::SaveSync::PullOutcome::Nothing;
-    };
-    auto wait = std::make_shared<Wait>();
-    QEventLoop loop;
-    QPointer<QEventLoop> loop_ptr(&loop);
-    std::thread([wait, folder, title_id, loop_ptr] {
-        const auto result = OpenPak::SaveSync::PullBeforeLaunch(
-            folder, title_id, [wait] { return wait->wanted.load(); });
-        wait->result = result;
-        wait->done = true;
-        QMetaObject::invokeMethod(
-            qApp,
-            [loop_ptr] {
-                if (loop_ptr) {
-                    loop_ptr->quit();
-                }
-            },
-            Qt::QueuedConnection);
-    }).detach();
-
-    QDialog box(g_host->main_window);
-    box.setWindowTitle(Tr("OpenPak"));
-    auto* layout = new QVBoxLayout(&box);
-    layout->addWidget(new QLabel(Tr("Checking cloud save...")));
-    auto* bar = new QProgressBar;
-    bar->setRange(0, 0);
-    bar->setTextVisible(false);
-    layout->addWidget(bar);
-    auto* buttons = new QDialogButtonBox;
-    buttons->addButton(Tr("Skip"), QDialogButtonBox::RejectRole);
-    QObject::connect(buttons, &QDialogButtonBox::rejected, &loop, &QEventLoop::quit);
-    layout->addWidget(buttons);
-    QTimer show_later;
-    show_later.setSingleShot(true);
-    QObject::connect(&show_later, &QTimer::timeout, &box, [&box] { box.show(); });
-    show_later.start(300);
-    QTimer ceiling;
-    ceiling.setSingleShot(true);
-    QObject::connect(&ceiling, &QTimer::timeout, &loop, &QEventLoop::quit);
-    ceiling.start(5000);
-    box.setWindowModality(Qt::ApplicationModal);
-    if (!wait->done) {
-        loop.exec();
-    }
-    // Skip, the ceiling or the answer: from here on a late pull writes nothing.
-    wait->wanted = wait->done.load();
-    show_later.stop();
-    box.hide();
-
-    const auto result = wait->done ? wait->result : OpenPak::SaveSync::PullOutcome::Nothing;
-    if (result == OpenPak::SaveSync::PullOutcome::Pulled) {
-        g_paused.erase(title_id);
-        LOG_INFO(Frontend, "OpenPak: cloud save applied for {:016X}", title_id);
-        Toast(Tr("Cloud save for %1 downloaded; the previous local copy was kept beside it.")
-                  .arg(title_name.isEmpty() ? NameOf(title_id) : title_name),
-              Kind::Saves);
-    } else if (result == OpenPak::SaveSync::PullOutcome::BothExist) {
-        // Starts on the local save; automatic sync for this title waits for the choice.
-        g_paused.insert(title_id);
-        Toast(Tr("%1 has a save here and a different one in the cloud. Choose one on the Cloud "
-                 "saves page.")
-                  .arg(title_name.isEmpty() ? NameOf(title_id) : title_name),
-              Kind::Saves);
-    } else {
-        g_paused.erase(title_id);
-    }
 }
 
-void AfterRun(u64 title_id) {
+void AfterRun(u64) {
     if (g_host) {
         g_host->running_title = 0;
     }
-    if (!IsApplication(title_id) || !SignedIn() ||
-        !UISettings::values.openpak_cloud_sync.GetValue() || g_paused.count(title_id) != 0) {
-        return;
-    }
-    // Local I/O here, while the save is final; the network on a worker.
-    const std::filesystem::path folder = SaveFolder(title_id);
-    std::vector<u8> zip = OpenPak::SaveSync::CaptureOnExit(folder, title_id);
-    if (zip.empty()) {
-        return;
-    }
-    const QString name = NameOf(title_id);
-    {
-        std::lock_guard lock(g_pushes_mutex);
-        ++g_pushes;
-    }
-    std::thread([folder, title_id, name, zip = std::move(zip)]() mutable {
-        const std::string error =
-            OpenPak::SaveSync::PushCaptured(folder, title_id, std::move(zip));
-        if (error.empty()) {
-            LOG_INFO(Frontend, "OpenPak: save pushed for {:016X}", title_id);
-            Toast(Tr("Save for %1 uploaded to OpenPak.").arg(name), Kind::Saves);
-        } else {
-            LOG_WARNING(Frontend, "OpenPak: save push for {:016X} failed: {}", title_id, error);
-            Toast(Tr("The save for %1 did not upload: %2").arg(name, QString::fromStdString(error)),
-                  Kind::Saves);
-        }
-        std::lock_guard lock(g_pushes_mutex);
-        --g_pushes;
-        g_pushes_cv.notify_all();
-    }).detach();
 }
 
-void FinishPending() {
-    // A save still going up when the window closes gets half a minute to arrive.
-    std::unique_lock lock(g_pushes_mutex);
-    g_pushes_cv.wait_for(lock, std::chrono::seconds(30), [] { return g_pushes == 0; });
-}
+void FinishPending() {}
 
 } // namespace OpenPakQt

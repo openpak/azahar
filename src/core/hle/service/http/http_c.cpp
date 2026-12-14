@@ -33,6 +33,7 @@
 #include "core/hle/service/fs/archive.h"
 #include "core/hle/service/http/http_c.h"
 #include "core/hw/aes/key.h"
+#include "core/openpak_3ds_identity.h"
 #include "core/openpak_profile.h"
 
 SERIALIZE_EXPORT_IMPL(Service::HTTP::HTTP_C)
@@ -410,7 +411,9 @@ void Context::MakeRequest() {
             url_info.host = std::move(mapped_host);
         } else if (!OpenPakProfile::Current().fetched) {
             static const std::pair<const char*, const char*> openpak_hosts[] = {
+                {"account.dev.nintendo.net", "account.openpak.org"},
                 {"account.nintendo.net", "account.openpak.org"},
+                {"nasc.dev.nintendowifi.net", "nasc.openpak.org"},
                 {"nasc.nintendowifi.net", "nasc.openpak.org"},
                 {"conntest.nintendowifi.net", "conntest.openpak.org"},
                 {"cbvc.cdn.nintendo.net", "cbvc.cdn.openpak.org"},
@@ -457,23 +460,8 @@ void Context::MakeRequest() {
     // friends elsewhere read "on Azahar" rather than "on 3DS" for the same identity.
     if (Settings::values.use_openpak_network.GetValue() &&
         url_info.host.ends_with(".openpak.org")) {
-        // "azahar/<version> (<os>)", the OS picked at compile time; no suffix on any platform
-        // outside the five OpenPak knows. Same string openpak-client builds for the desktop.
-#if defined(__ANDROID__)
-        constexpr const char* openpak_os = " (android)";
-#elif defined(_WIN32)
-        constexpr const char* openpak_os = " (windows)";
-#elif defined(__APPLE__) && TARGET_OS_IPHONE
-        constexpr const char* openpak_os = " (ios)";
-#elif defined(__APPLE__)
-        constexpr const char* openpak_os = " (macos)";
-#elif defined(__linux__)
-        constexpr const char* openpak_os = " (linux)";
-#else
-        constexpr const char* openpak_os = "";
-#endif
-        pending_headers.push_back(Context::RequestHeader(
-            "X-OpenPak-Client", fmt::format("azahar/{}{}", Common::g_build_version, openpak_os)));
+        pending_headers.push_back(
+            Context::RequestHeader("X-OpenPak-Client", OpenPak3DSIdentity::ClientHeaderValue()));
     }
 
     httplib::Params ascii_form;
@@ -580,22 +568,32 @@ void Context::MakeRequestSSL(httplib::Request& request, const Common::URLInfo& u
     });
 
     if (uses_default_client_cert) {
-        cert_data = clcert_data->certificate.data();
-        key_data = clcert_data->private_key.data();
-        cert_size = static_cast<long>(clcert_data->certificate.size());
-        key_size = static_cast<long>(clcert_data->private_key.size());
+        if (clcert_data && clcert_data->init && !clcert_data->certificate.empty() &&
+            !clcert_data->private_key.empty()) {
+            cert_data = clcert_data->certificate.data();
+            key_data = clcert_data->private_key.data();
+            cert_size = static_cast<long>(clcert_data->certificate.size());
+            key_size = static_cast<long>(clcert_data->private_key.size());
+        }
     } else if (auto client_cert = ssl_config.client_cert_ctx.lock()) {
-        cert_data = client_cert->certificate.data();
-        key_data = client_cert->private_key.data();
-        cert_size = static_cast<long>(client_cert->certificate.size());
-        key_size = static_cast<long>(client_cert->private_key.size());
+        if (!client_cert->certificate.empty() && !client_cert->private_key.empty()) {
+            cert_data = client_cert->certificate.data();
+            key_data = client_cert->private_key.data();
+            cert_size = static_cast<long>(client_cert->certificate.size());
+            key_size = static_cast<long>(client_cert->private_key.size());
+        }
     }
 
     std::unique_ptr<httplib::SSLClient> client;
-    if (cert_data && key_data) {
+    if (cert_data && key_data && cert_size > 0 && key_size > 0) {
         cert = d2i_X509(nullptr, &cert_data, cert_size);
         key = d2i_PrivateKey(EVP_PKEY_RSA, nullptr, &key_data, key_size);
-        client = std::make_unique<httplib::SSLClient>(url_info.host, url_info.port, cert, key);
+        if (cert && key) {
+            client = std::make_unique<httplib::SSLClient>(url_info.host, url_info.port, cert, key);
+        } else {
+            LOG_WARNING(Service_HTTP, "Failed to parse client certificate/key; connecting without mTLS");
+            client = std::make_unique<httplib::SSLClient>(url_info.host, url_info.port);
+        }
     } else {
         client = std::make_unique<httplib::SSLClient>(url_info.host, url_info.port);
     }

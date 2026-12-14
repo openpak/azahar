@@ -6,6 +6,7 @@
 
 #include <functional>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace OpenPakProfile {
@@ -13,10 +14,14 @@ namespace OpenPakProfile {
 struct Applied {
     bool fetched = false; // false: nothing applied, http_c's compiled-in map is the truth
     int version = 0;
-    std::string source;                    // "fetched" | "cached" | "built-in"
-    std::vector<std::string> suffixes;     // families whose names are answered on openpak.org
-    std::vector<std::string> exact;        // single names outside a family
-    std::vector<std::string> never;        // names that must reach the real internet untouched
+    std::string source; // "fetched" | "cached" | "built-in"
+    std::string server_address;
+    std::string ca_url;
+    std::string ca_sha256;
+    std::vector<std::string> suffixes;                    // families whose names are answered on openpak.org
+    std::vector<std::string> exact;                       // single names outside a family
+    std::vector<std::string> never;                       // names that must reach the real internet untouched
+    std::unordered_map<std::string, std::string> overrides; // exact host -> literal IP address
 };
 
 // What the frontend's OpenPak client library supplies (docs/signed-ceiling.md). citra_qt links
@@ -46,9 +51,27 @@ void Refresh();
 Applied Current();
 
 // The §4e rewrite: a Nintendo name under an applied family becomes the same name on
-// openpak.org; a name in `never` comes back untouched; an unapplied or unmatched host comes
-// back empty so the caller uses its compiled-in map.
+// openpak.org (collapsing .dev.nintendowifi.net / .dev.nintendo.net to .openpak.org); a name in
+// `never` comes back untouched; an unapplied or unmatched host comes back empty so the caller
+// uses its compiled-in map.
 std::string MapHost(const std::string& host);
+
+// Socket/DNS rewrite for soc:U: honours `never` and `redirect.overrides` (returning the literal
+// IP), then MapHost (or the built-in 3DS host family map when no profile is fetched yet). Returns
+// empty when the host should be resolved unchanged.
+std::string MapSocketHost(const std::string& host);
+
+// Primary and secondary NAT-check server addresses from the applied profile (or defaults).
+std::string ServerAddress();
+std::string NatAddress();
+
+// Returns the SHA-256-pinned OpenPak Network CA PEM (from <ConfigDir>/openpak/ca.pem,
+// downloading over public TLS when missing or stale). Empty if unavailable/unverified.
+std::string EnsureCaPem();
+
+// For unit tests: validate/parse and apply a profile JSON payload in memory, or reset state.
+bool ApplyJsonForTest(const std::string& body, const std::string& source = "fetched");
+void ResetForTest();
 
 // For the settings UI.
 std::string StatusLine();

@@ -65,6 +65,7 @@ void ConfigureOpenPak::Build() {
     account_layout->addLayout(open_row);
     cloud_sync = new QCheckBox(Tr("Sync cloud saves automatically when a game starts and stops"));
     account_layout->addWidget(cloud_sync);
+    cloud_sync->hide();
     layout->addWidget(account);
 
     // Notifications

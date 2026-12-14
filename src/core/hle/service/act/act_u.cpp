@@ -13,7 +13,7 @@ ACT_U::ACT_U(std::shared_ptr<Module> act) : Module::Interface(std::move(act), "a
         {0x0001, &ACT_U::Initialize, "Initialize"},
         {0x0002, &ACT_U::GetErrorCode, "GetErrorCode"},
         {0x0003, nullptr, "GetLastResponseCode"},
-        {0x0005, nullptr, "GetCommonInfo"},
+        {0x0005, &ACT_U::GetCommonInfo, "GetCommonInfo"},
         {0x0006, &ACT_U::GetAccountInfo, "GetAccountInfo"},
         {0x0007, nullptr, "GetResultAsync"},
         {0x0008, nullptr, "GetMiiImageData"},

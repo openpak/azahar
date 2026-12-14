@@ -1,16 +1,21 @@
-// Copyright 2015-2025 Citra Emulator Project / Azahar Emulator Project
+// Copyright 2015-2026 Citra Emulator Project / Azahar Emulator Project
 // Licensed under GPLv2 or any later version
 // Refer to the license.txt file included.
 
 #pragma once
 
+#include <array>
+#include <atomic>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include "common/common_types.h"
 #include "core/hle/service/service.h"
 
 namespace Core {
 class System;
-}
+struct TimingEventType;
+} // namespace Core
 
 namespace Kernel {
 class Event;
@@ -73,10 +78,54 @@ struct Comment {
 };
 static_assert(sizeof(Comment) == 0x20, "Comment has incorrect size");
 
+struct FriendPresence {
+    std::array<u8, 0x2C> presence{};
+    u8 is_presence_loaded = 0;
+    u8 has_sent_invitation = 0;
+    u8 found = 0;
+    u8 padding = 0;
+};
+static_assert(sizeof(FriendPresence) == 0x30, "FriendPresence has incorrect size");
+
+struct EventNotification {
+    u8 type = 0;
+    std::array<u8, 7> padding{};
+    FriendKey friend_key{};
+};
+static_assert(sizeof(EventNotification) == 0x18, "EventNotification has incorrect size");
+
+struct GameAuthenticationData {
+    u32 nasc_result = 0;
+    u32 http_status_code = 0;
+    std::array<char, 0x20> server_address{};
+    u16 server_port = 0;
+    std::array<u8, 6> padding{};
+    std::array<char, 0x100> auth_token{};
+    u64 server_time = 0;
+};
+static_assert(sizeof(GameAuthenticationData) == 0x138, "GameAuthenticationData has incorrect size");
+
+struct ServiceLocatorData {
+    u32 nasc_result = 0;
+    u32 http_status_code = 0;
+    std::array<char, 0x80> service_host{};
+    std::array<char, 0x100> service_token{};
+    u8 status_data = 0;
+    std::array<u8, 7> padding{};
+    u64 server_time = 0;
+};
+static_assert(sizeof(ServiceLocatorData) == 0x198, "ServiceLocatorData has incorrect size");
+
 class Module final {
 public:
     explicit Module(Core::System& system);
     ~Module();
+
+    struct AsyncState {
+        std::atomic<bool> alive{true};
+        std::mutex mutex;
+        std::deque<std::shared_ptr<Kernel::Event>> pending_signals;
+    };
 
     class Interface : public ServiceFramework<Interface> {
     public:
@@ -84,189 +133,87 @@ public:
         ~Interface();
 
     protected:
-        /**
-         * FRD::GetMyPresence service function
-         *  Inputs:
-         *      64 : sizeof (MyPresence) << 14 | 2
-         *      65 : Address of MyPresence structure
-         *  Outputs:
-         *      1 : Result of function, 0 on success, otherwise error code
-         */
         void GetMyPresence(Kernel::HLERequestContext& ctx);
-
-        /**
-         * FRD::GetFriendKeyList service function
-         *  Inputs:
-         *      1 : Unknown
-         *      2 : Max friends count
-         *      65 : Address of FriendKey List
-         *  Outputs:
-         *      1 : Result of function, 0 on success, otherwise error code
-         *      2 : FriendKey count filled
-         */
         void GetFriendKeyList(Kernel::HLERequestContext& ctx);
-
-        /**
-         * FRD::GetFriendProfile service function
-         *  Inputs:
-         *      1 : Friends count
-         *      2 : Friends count << 18 | 2
-         *      3 : Address of FriendKey List
-         *      64 : (count * sizeof (Profile)) << 10 | 2
-         *      65 : Address of Profiles List
-         *  Outputs:
-         *      1 : Result of function, 0 on success, otherwise error code
-         */
         void GetFriendProfile(Kernel::HLERequestContext& ctx);
-
-        /**
-         * FRD::GetFriendAttributeFlags service function
-         *  Inputs:
-         *      1 : Friends count
-         *      2 : Friends count << 18 | 2
-         *      3 : Address of FriendKey List
-         *      65 : Address of AttributeFlags
-         *  Outputs:
-         *      1 : Result of function, 0 on success, otherwise error code
-         */
         void GetFriendAttributeFlags(Kernel::HLERequestContext& ctx);
-
-        /**
-         * FRD::GetMyFriendKey service function
-         *  Inputs:
-         *      none
-         *  Outputs:
-         *      1 : Result of function, 0 on success, otherwise error code
-         *      2-5 : FriendKey
-         */
         void GetMyFriendKey(Kernel::HLERequestContext& ctx);
-
-        /**
-         * FRD::GetMyScreenName service function
-         *  Outputs:
-         *      1 : Result of function, 0 on success, otherwise error code
-         *      2 : UTF16 encoded name (max 11 symbols)
-         */
         void GetMyScreenName(Kernel::HLERequestContext& ctx);
-
-        /**
-         * FRD::GetMyMii service function
-         *  Outputs:
-         *      1 : Result of function, 0 on success, otherwise error code
-         *      2 : MiiStoreData structure
-         */
         void GetMyMii(Kernel::HLERequestContext& ctx);
-
-        /**
-         * FRD::GetMyProfile service function
-         *  Outputs:
-         *      1 : Result of function, 0 on success, otherwise error code
-         *    2-3 : Profile structure
-         */
         void GetMyProfile(Kernel::HLERequestContext& ctx);
-
-        /**
-         * FRD::GetMyComment service function
-         *  Outputs:
-         *      1 : Result of function, 0 on success, otherwise error code
-         *      2 : UTF16 encoded comment (max 16 symbols)
-         */
         void GetMyComment(Kernel::HLERequestContext& ctx);
-
-        /**
-         * FRD::GetMyFavoriteGame service function
-         *  Outputs:
-         *      1 : Result of function, 0 on success, otherwise error code
-         *    2-3 : Game structure
-         */
         void GetMyFavoriteGame(Kernel::HLERequestContext& ctx);
-
-        /**
-         * FRD::GetMyPlayingGame service function
-         *  Outputs:
-         *      1 : Result of function, 0 on success, otherwise error code
-         *    2-3 : Game structure
-         */
         void GetMyPlayingGame(Kernel::HLERequestContext& ctx);
-
-        /**
-         * FRD::GetMyPreference service function
-         *  Outputs:
-         *      1 : Result of function, 0 on success, otherwise error code
-         *      2 : Public mode (byte, 0 = private, non-zero = public)
-         *      3 : Show current game (byte, 0 = don't show, non-zero = show)
-         *      4 : Show game history (byte, 0 = don't show, non-zero = show)
-         */
         void GetMyPreference(Kernel::HLERequestContext& ctx);
-
-        /**
-         * FRD::UnscrambleLocalFriendCode service function
-         *  Inputs:
-         *      1 : Friend code count
-         *      2 : ((count * 12) << 14) | 0x402
-         *      3 : Pointer to encoded friend codes. Each is 12 bytes large
-         *      64 : ((count * 8) << 14) | 2
-         *      65 : Pointer to write decoded local friend codes to. Each is 8 bytes large.
-         *  Outputs:
-         *      1 : Result of function, 0 on success, otherwise error code
-         */
+        void GetMyLocalAccountId(Kernel::HLERequestContext& ctx);
+        void GetMyNcPrincipalId(Kernel::HLERequestContext& ctx);
+        void GetMyPassword(Kernel::HLERequestContext& ctx);
+        void GetFriendPresence(Kernel::HLERequestContext& ctx);
+        void GetFriendScreenName(Kernel::HLERequestContext& ctx);
+        void GetFriendMii(Kernel::HLERequestContext& ctx);
+        void GetFriendRelationship(Kernel::HLERequestContext& ctx);
+        void GetFriendPlayingGame(Kernel::HLERequestContext& ctx);
+        void GetFriendFavoriteGame(Kernel::HLERequestContext& ctx);
+        void GetFriendInfo(Kernel::HLERequestContext& ctx);
+        void GetFriendComment(Kernel::HLERequestContext& ctx);
+        void IsIncludedInFriendList(Kernel::HLERequestContext& ctx);
         void UnscrambleLocalFriendCode(Kernel::HLERequestContext& ctx);
-
-        /**
-         * FRD::SetClientSdkVersion service function
-         *  Inputs:
-         *      1 : Used SDK Version
-         *  Outputs:
-         *      1 : Result of function, 0 on success, otherwise error code
-         */
+        void UpdateGameModeDescription(Kernel::HLERequestContext& ctx);
+        void UpdateGameMode(Kernel::HLERequestContext& ctx);
+        void SendInvitation(Kernel::HLERequestContext& ctx);
+        void AttachToEventNotification(Kernel::HLERequestContext& ctx);
+        void SetNotificationMask(Kernel::HLERequestContext& ctx);
+        void GetEventNotification(Kernel::HLERequestContext& ctx);
         void SetClientSdkVersion(Kernel::HLERequestContext& ctx);
-
-        /**
-         * FRD::Login service function
-         *  Inputs:
-         *      65 : Address of unknown event
-         *  Outputs:
-         *      1  : Result of function, 0 on success, otherwise error code
-         */
         void Login(Kernel::HLERequestContext& ctx);
-
-        /**
-         * FRD::IsOnline service function
-         *  Inputs:
-         *      none
-         *  Outputs:
-         *      1  : Result of function, 0 on success, otherwise error code
-         *      2  : Online state (8-bit, 0 = not online, non-zero = online)
-         */
+        void Logout(Kernel::HLERequestContext& ctx);
         void IsOnline(Kernel::HLERequestContext& ctx);
-
-        /**
-         * FRD::HasLoggedIn service function
-         *  Outputs:
-         *      1 : Result of function, 0 on success, otherwise error code
-         *      2 : If the user has logged in 1, otherwise 0
-         */
         void HasLoggedIn(Kernel::HLERequestContext& ctx);
-
-        /**
-         * FRD::GetLastResponseResult service function
-         *  Inputs:
-         *      none
-         *  Outputs:
-         *      1 : Result of function, 0 on success, otherwise error code
-         */
         void GetLastResponseResult(Kernel::HLERequestContext& ctx);
+        void PrincipalIdToFriendCode(Kernel::HLERequestContext& ctx);
+        void FriendCodeToPrincipalId(Kernel::HLERequestContext& ctx);
+        void IsValidFriendCode(Kernel::HLERequestContext& ctx);
+        void ResultToErrorCode(Kernel::HLERequestContext& ctx);
+        void RequestGameAuthentication(Kernel::HLERequestContext& ctx);
+        void GetGameAuthenticationData(Kernel::HLERequestContext& ctx);
+        void RequestServiceLocator(Kernel::HLERequestContext& ctx);
+        void GetServiceLocatorData(Kernel::HLERequestContext& ctx);
+        void DetectNatProperties(Kernel::HLERequestContext& ctx);
+        void GetNatProperties(Kernel::HLERequestContext& ctx);
+        void GetExtendedNatProperties(Kernel::HLERequestContext& ctx);
+        void GetServerTimeInterval(Kernel::HLERequestContext& ctx);
+        void AllowHalfAwake(Kernel::HLERequestContext& ctx);
+        void GetServerTypes(Kernel::HLERequestContext& ctx);
 
     protected:
         std::shared_ptr<Module> frd;
     };
 
 private:
+    void SignalEventAsync(std::shared_ptr<Kernel::Event> event, s64 delay_cycles = 0);
+    void PushNotificationLocked(u8 type, const FriendKey& sender);
+    u64 ResolveCallerTitleId(Kernel::HLERequestContext& ctx) const;
+
     FriendKey my_friend_key = {0, 0, 0ull};
     MyPresence my_presence = {};
     bool logged_in = false;
-    std::shared_ptr<Kernel::Event> login_event;
-    Core::TimingEventType* login_delay_event;
+
+    std::mutex state_mutex;
+    Result last_response_result = ResultSuccess;
+    GameAuthenticationData game_auth_data = {};
+    ServiceLocatorData service_locator_data = {};
+    u32 nat_mapping_type = 0;
+    u32 nat_filtering_type = 0;
+    u32 nat_port_increment = 0;
+    u64 server_time_diff_ns = 0;
+
+    std::shared_ptr<Kernel::Event> notification_event;
+    u32 notification_mask = 0x1FF;
+    std::deque<EventNotification> notifications;
+    bool notifications_overflow = false;
+
+    std::shared_ptr<AsyncState> async_state;
+    Core::TimingEventType* async_signal_event = nullptr;
     Core::System& system;
 
     template <class Archive>

@@ -11,11 +11,10 @@ OpenPak's Azahar Emulator.
 
 ## What it does
 
-- Connect this emulator to OpenPak (Configure, General, OpenPak). The HTTP service maps the 3DS Nintendo Network hostnames (account, NASC, conntest, Miiverse, BOSS, eShop SOAP) to their OpenPak equivalents before each request.
-- Fetches the OpenPak network profile at launch, with a stored last-known-good copy and a compiled-in fallback.
-- Shared OpenPak menu and window: sign-in, account, friends, cloud saves, mods, status and settings.
-- Cloud saves for each application's SD save folder, keyed by title id.
-- Mods through LayeredFS, one mod per title.
+- **Connection switch & network profile:** **Configure → General → OpenPak** toggles OpenPak networking (`use_openpak_network`). At launch, `OpenPakProfile` fetches `/api/v1/network/profile?platform=3ds`, validates it against the signed ceiling, caches the profile, and SHA-256-pins the OpenPak Network CA (`openpak/ca.pem`).
+- **Zero-dump HLE online services:** Persists OpenPak 3DS identity (`GET /api/v1/me/3ds`) and a synthetic persistent console device profile (`fcdcert`, `csnum`, Nintendo OUI MAC), and implements HLE `frd:u`/`frd:a` (NASC `LOGIN` & `SVCLOC`, UDP NNCS NAT checks, friend-code math) and `act:u`/`act:a` (`GetCommonInfo` / `GetAccountInfo`).
+- **Real-NAND LLE & HTTP/socket redirects:** Rewrites Nintendo HTTP hosts (`http:C`), socket DNS lookups (`soc:U` `GetHostByName` / `GetAddrInfoImpl`), `redirect.overrides`, and `.dev.*` domains, and connects cleanly without mTLS when dumped `ClCertA` is absent.
+- **Shared OpenPak menu & window (`openpak-client` v0.6.0):** Account sign-in with 2FA, 3DS identity view, friends UI, manual cloud saves, LayeredFS mods, status, and settings across desktop and Android.
 
 ## Build
 
@@ -23,10 +22,11 @@ OpenPak's Azahar Emulator.
 git clone --recursive https://github.com/openpak/azahar
 ```
 
-Build steps are upstream's, see the [Azahar wiki](https://github.com/azahar-emu/azahar/wiki/Building-From-Source). The `externals/openpak-client` submodule is private. See [deploy](docs/deploy.md) for the OpenPak-specific notes.
+Build steps are upstream's, see the [Azahar wiki](https://github.com/azahar-emu/azahar/wiki/Building-From-Source). See [deploy](docs/deploy.md) for OpenPak-specific notes.
 
 ## Docs
 
+- [OpenPak architecture notes](OPENPAK.md)
 - [Protocol](docs/protocol.md)
 - [Evidence](docs/evidence.md)
 - [Deploy](docs/deploy.md)
